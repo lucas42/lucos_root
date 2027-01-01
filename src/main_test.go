@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -12,14 +16,14 @@ import (
 // ---- Panel state-machine tests ----
 
 func TestConfigyOKFalseBeforeFetch(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	if p.ConfigyOK() {
 		t.Error("ConfigyOK should be false before any fetch")
 	}
 }
 
 func TestServiceNotUnavailableOnFirstFailure(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{Domain: "test.l42.eu"}
 	p.recordFailure(entry)
 	if entry.Unavailable {
@@ -28,7 +32,7 @@ func TestServiceNotUnavailableOnFirstFailure(t *testing.T) {
 }
 
 func TestServiceBecomesUnavailableAfterThreshold(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{
 		Domain:       "test.l42.eu",
 		failingSince: time.Now().Add(-2 * unavailableAfter), // well past threshold
@@ -40,7 +44,7 @@ func TestServiceBecomesUnavailableAfterThreshold(t *testing.T) {
 }
 
 func TestServiceUnavailableFlagNotSetBeforeThreshold(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{
 		Domain:       "test.l42.eu",
 		failingSince: time.Now().Add(-30 * time.Minute), // under 1-hour threshold
@@ -64,7 +68,7 @@ func TestFetchInfoUpdatesEntry(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	p.scheme = "http" // point at plain-HTTP mock
 	p.httpClient = mock.Client()
 
@@ -95,7 +99,7 @@ func TestFetchInfoUpdatesEntry(t *testing.T) {
 
 func TestFetchInfoRecordsFailureOnError(t *testing.T) {
 	// Point at a server that immediately closes the connection
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	p.scheme = "http"
 	entry := &ServiceEntry{Domain: "127.0.0.1:1"} // port 1 — should fail to connect
 
@@ -113,7 +117,7 @@ func TestFetchInfoRecordsFailureOnError(t *testing.T) {
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	p := newServiceListPanel("", "test_system")
+	p := newServiceListPanel("", "", "test_system")
 	srv, err := newServer(p, "test_system")
 	if err != nil {
 		t.Fatalf("newServer: %v", err)
@@ -260,5 +264,75 @@ func TestServiceWorkerContainsPreamble(t *testing.T) {
 	// indicator spins forever (lucas42/lucos_root#145).
 	if !strings.Contains(body, "self.clients.claim()") {
 		t.Error("serviceworker.js should claim existing clients on activate")
+	}
+}
+
+func TestLoganneConfigIsRequired(t *testing.T) {
+	for _, name := range []string{"LOGANNE_ENDPOINT", "KEY_LUCOS_LOGANNE"} {
+		for _, value := range []string{"", " \n"} {
+			t.Setenv("LOGANNE_ENDPOINT", "http://loganne.test/events")
+			t.Setenv("KEY_LUCOS_LOGANNE", "test-key")
+			t.Setenv(name, value)
+			if _, _, err := loganneConfigFromEnv(); err == nil || !strings.HasPrefix(err.Error(), name+" ") {
+				t.Errorf("expected an error naming %s for %q, got %v", name, value, err)
+			}
+		}
+	}
+	t.Setenv("LOGANNE_ENDPOINT", "http://loganne.test/events")
+	t.Setenv("KEY_LUCOS_LOGANNE", "test-key\n")
+	endpoint, key, err := loganneConfigFromEnv()
+	if err != nil || endpoint != "http://loganne.test/events" || key != "test-key" {
+		t.Errorf("got %q, %q, %v", endpoint, key, err)
+	}
+}
+
+// lockedBuffer collects log output written by the posting goroutine.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLoganneEventSendsKeyAndLogsRejection(t *testing.T) {
+	auth := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	var logged lockedBuffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	p := newServiceListPanel(srv.URL, "test-key", "lucos_root")
+	p.emitLoganneLocked("serviceUnavailable", "test")
+
+	select {
+	case got := <-auth:
+		if got != "Bearer test-key" {
+			t.Errorf("Authorization header was %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no request made")
+	}
+	expected := "ERROR: loganne rejected serviceUnavailable event with HTTP 401"
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(logged.String(), expected); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("rejection not logged, got %q", logged.String())
+		}
+	}
+	if strings.Contains(logged.String(), "test-key") {
+		t.Error("key was logged")
 	}
 }

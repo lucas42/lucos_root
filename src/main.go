@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -75,18 +76,21 @@ type ServiceListPanel struct {
 	// httpClient is cookie-jar-capable and can carry auth headers/cookies for
 	// future authenticated panels (see architect's seam notes, lucos_root#126).
 	httpClient *http.Client
-	loganne    string
-	system     string
+	// loganneEndpoint is where events are posted, with loganneKey sent on each one.
+	loganneEndpoint string
+	loganneKey      string
+	system          string
 	// scheme is the URL scheme used when fetching /_info endpoints.
 	// Defaults to "https"; overridden to "http" in unit tests.
 	scheme string
 }
 
-func newServiceListPanel(loganne, system string) *ServiceListPanel {
+func newServiceListPanel(loganneEndpoint, loganneKey, system string) *ServiceListPanel {
 	return &ServiceListPanel{
-		loganne: loganne,
-		system:  system,
-		scheme:  "https",
+		loganneEndpoint: loganneEndpoint,
+		loganneKey:      loganneKey,
+		system:          system,
+		scheme:          "https",
 		httpClient: &http.Client{
 			Timeout: fetchTimeout,
 			// Jar: nil → no cookie jar yet; easy to add for future auth panels.
@@ -224,34 +228,52 @@ func (p *ServiceListPanel) recordFailure(entry *ServiceEntry) {
 	}
 }
 
+// loganneConfigFromEnv returns where to post Loganne events and the key to send
+// with them, both of which must be set. Surrounding whitespace is ignored.
+func loganneConfigFromEnv() (endpoint, key string, err error) {
+	endpoint = strings.TrimSpace(os.Getenv("LOGANNE_ENDPOINT"))
+	if endpoint == "" {
+		return "", "", errors.New("LOGANNE_ENDPOINT environment variable not set")
+	}
+	key = strings.TrimSpace(os.Getenv("KEY_LUCOS_LOGANNE"))
+	if key == "" {
+		return "", "", errors.New("KEY_LUCOS_LOGANNE environment variable not set")
+	}
+	return endpoint, key, nil
+}
+
+// loganneClient doesn't follow redirects, so the key only goes to the configured endpoint.
+var loganneClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 // emitLoganneLocked posts a Loganne event asynchronously.
 // Must be called with p.mu held (it fires a goroutine and returns immediately).
 func (p *ServiceListPanel) emitLoganneLocked(eventType, humanReadable string) {
-	if p.loganne == "" {
-		return
-	}
-	endpoint := p.loganne
+	endpoint := p.loganneEndpoint
 	system := p.system
+	key := p.loganneKey
 	go func() {
 		body := fmt.Sprintf(`{"type":%q,"humanReadable":%q,"source":%q}`, eventType, humanReadable, system)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 		if err != nil {
-			log.Printf("WARN: build loganne request: %v", err)
+			log.Printf("ERROR: build loganne request for %s event: %v", eventType, err)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", system)
-		resp, err := p.httpClient.Do(req)
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := loganneClient.Do(req)
 		if err != nil {
-			log.Printf("WARN: loganne post: %v", err)
+			log.Printf("ERROR: loganne post of %s event: %v", eventType, err)
 			return
 		}
 		defer resp.Body.Close()
 		io.ReadAll(resp.Body) //nolint:errcheck
 		if resp.StatusCode >= 300 {
-			log.Printf("WARN: loganne returned HTTP %d", resp.StatusCode)
+			log.Printf("ERROR: loganne rejected %s event with HTTP %d", eventType, resp.StatusCode)
 		}
 	}()
 }
@@ -487,9 +509,12 @@ func main() {
 	if port == "" {
 		port = "8003"
 	}
-	loganne := os.Getenv("LOGANNE_ENDPOINT")
+	loganneEndpoint, loganneKey, err := loganneConfigFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	panel := newServiceListPanel(loganne, system)
+	panel := newServiceListPanel(loganneEndpoint, loganneKey, system)
 
 	log.Printf("Starting %s — performing initial service sweep...", system)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
