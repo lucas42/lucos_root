@@ -10,6 +10,7 @@ A homescreen for lucos modules.
 Apache 2.4
 
 ## Environment Variables
+* `LOGANNE_ENDPOINT` - where Loganne events are posted; the app won't start without it
 * `KEY_LUCOS_LOGANNE` - the key sent to Loganne with each event; the app won't start without it
 
 ## Running

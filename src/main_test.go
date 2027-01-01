@@ -16,14 +16,14 @@ import (
 // ---- Panel state-machine tests ----
 
 func TestConfigyOKFalseBeforeFetch(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	if p.ConfigyOK() {
 		t.Error("ConfigyOK should be false before any fetch")
 	}
 }
 
 func TestServiceNotUnavailableOnFirstFailure(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{Domain: "test.l42.eu"}
 	p.recordFailure(entry)
 	if entry.Unavailable {
@@ -32,7 +32,7 @@ func TestServiceNotUnavailableOnFirstFailure(t *testing.T) {
 }
 
 func TestServiceBecomesUnavailableAfterThreshold(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{
 		Domain:       "test.l42.eu",
 		failingSince: time.Now().Add(-2 * unavailableAfter), // well past threshold
@@ -44,7 +44,7 @@ func TestServiceBecomesUnavailableAfterThreshold(t *testing.T) {
 }
 
 func TestServiceUnavailableFlagNotSetBeforeThreshold(t *testing.T) {
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	entry := &ServiceEntry{
 		Domain:       "test.l42.eu",
 		failingSince: time.Now().Add(-30 * time.Minute), // under 1-hour threshold
@@ -68,7 +68,7 @@ func TestFetchInfoUpdatesEntry(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	p.scheme = "http" // point at plain-HTTP mock
 	p.httpClient = mock.Client()
 
@@ -99,7 +99,7 @@ func TestFetchInfoUpdatesEntry(t *testing.T) {
 
 func TestFetchInfoRecordsFailureOnError(t *testing.T) {
 	// Point at a server that immediately closes the connection
-	p := newServiceListPanel("", "test")
+	p := newServiceListPanel("", "", "test")
 	p.scheme = "http"
 	entry := &ServiceEntry{Domain: "127.0.0.1:1"} // port 1 — should fail to connect
 
@@ -117,7 +117,7 @@ func TestFetchInfoRecordsFailureOnError(t *testing.T) {
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	p := newServiceListPanel("", "test_system")
+	p := newServiceListPanel("", "", "test_system")
 	srv, err := newServer(p, "test_system")
 	if err != nil {
 		t.Fatalf("newServer: %v", err)
@@ -267,16 +267,22 @@ func TestServiceWorkerContainsPreamble(t *testing.T) {
 	}
 }
 
-func TestLoganneKeyIsRequired(t *testing.T) {
-	for _, value := range []string{"", " \n"} {
-		t.Setenv("KEY_LUCOS_LOGANNE", value)
-		if _, err := loganneKeyFromEnv(); err == nil || !strings.Contains(err.Error(), "KEY_LUCOS_LOGANNE") {
-			t.Errorf("expected an error naming the variable for %q, got %v", value, err)
+func TestLoganneConfigIsRequired(t *testing.T) {
+	for _, name := range []string{"LOGANNE_ENDPOINT", "KEY_LUCOS_LOGANNE"} {
+		for _, value := range []string{"", " \n"} {
+			t.Setenv("LOGANNE_ENDPOINT", "http://loganne.test/events")
+			t.Setenv("KEY_LUCOS_LOGANNE", "test-key")
+			t.Setenv(name, value)
+			if _, _, err := loganneConfigFromEnv(); err == nil || !strings.HasPrefix(err.Error(), name+" ") {
+				t.Errorf("expected an error naming %s for %q, got %v", name, value, err)
+			}
 		}
 	}
+	t.Setenv("LOGANNE_ENDPOINT", "http://loganne.test/events")
 	t.Setenv("KEY_LUCOS_LOGANNE", "test-key\n")
-	if key, err := loganneKeyFromEnv(); err != nil || key != "test-key" {
-		t.Errorf("got %q, %v", key, err)
+	endpoint, key, err := loganneConfigFromEnv()
+	if err != nil || endpoint != "http://loganne.test/events" || key != "test-key" {
+		t.Errorf("got %q, %q, %v", endpoint, key, err)
 	}
 }
 
@@ -309,8 +315,7 @@ func TestLoganneEventSendsKeyAndLogsRejection(t *testing.T) {
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
 
-	p := newServiceListPanel(srv.URL, "lucos_root")
-	p.loganneKey = "test-key"
+	p := newServiceListPanel(srv.URL, "test-key", "lucos_root")
 	p.emitLoganneLocked("serviceUnavailable", "test")
 
 	select {

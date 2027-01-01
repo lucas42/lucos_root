@@ -76,20 +76,21 @@ type ServiceListPanel struct {
 	// httpClient is cookie-jar-capable and can carry auth headers/cookies for
 	// future authenticated panels (see architect's seam notes, lucos_root#126).
 	httpClient *http.Client
-	loganne    string
-	// loganneKey is sent to Loganne with each event.
-	loganneKey string
-	system     string
+	// loganneEndpoint is where events are posted, with loganneKey sent on each one.
+	loganneEndpoint string
+	loganneKey      string
+	system          string
 	// scheme is the URL scheme used when fetching /_info endpoints.
 	// Defaults to "https"; overridden to "http" in unit tests.
 	scheme string
 }
 
-func newServiceListPanel(loganne, system string) *ServiceListPanel {
+func newServiceListPanel(loganneEndpoint, loganneKey, system string) *ServiceListPanel {
 	return &ServiceListPanel{
-		loganne: loganne,
-		system:  system,
-		scheme:  "https",
+		loganneEndpoint: loganneEndpoint,
+		loganneKey:      loganneKey,
+		system:          system,
+		scheme:          "https",
 		httpClient: &http.Client{
 			Timeout: fetchTimeout,
 			// Jar: nil → no cookie jar yet; easy to add for future auth panels.
@@ -227,14 +228,18 @@ func (p *ServiceListPanel) recordFailure(entry *ServiceEntry) {
 	}
 }
 
-// loganneKeyFromEnv returns the key to send to Loganne, which must be set.
-// Surrounding whitespace isn't valid in a header.
-func loganneKeyFromEnv() (string, error) {
-	key := strings.TrimSpace(os.Getenv("KEY_LUCOS_LOGANNE"))
-	if key == "" {
-		return "", errors.New("KEY_LUCOS_LOGANNE environment variable not set")
+// loganneConfigFromEnv returns where to post Loganne events and the key to send
+// with them, both of which must be set. Surrounding whitespace is ignored.
+func loganneConfigFromEnv() (endpoint, key string, err error) {
+	endpoint = strings.TrimSpace(os.Getenv("LOGANNE_ENDPOINT"))
+	if endpoint == "" {
+		return "", "", errors.New("LOGANNE_ENDPOINT environment variable not set")
 	}
-	return key, nil
+	key = strings.TrimSpace(os.Getenv("KEY_LUCOS_LOGANNE"))
+	if key == "" {
+		return "", "", errors.New("KEY_LUCOS_LOGANNE environment variable not set")
+	}
+	return endpoint, key, nil
 }
 
 // loganneClient doesn't follow redirects, so the key only goes to the configured endpoint.
@@ -245,10 +250,7 @@ var loganneClient = &http.Client{
 // emitLoganneLocked posts a Loganne event asynchronously.
 // Must be called with p.mu held (it fires a goroutine and returns immediately).
 func (p *ServiceListPanel) emitLoganneLocked(eventType, humanReadable string) {
-	if p.loganne == "" {
-		return
-	}
-	endpoint := p.loganne
+	endpoint := p.loganneEndpoint
 	system := p.system
 	key := p.loganneKey
 	go func() {
@@ -507,15 +509,12 @@ func main() {
 	if port == "" {
 		port = "8003"
 	}
-	loganne := os.Getenv("LOGANNE_ENDPOINT")
-
-	loganneKey, err := loganneKeyFromEnv()
+	loganneEndpoint, loganneKey, err := loganneConfigFromEnv()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	panel := newServiceListPanel(loganne, system)
-	panel.loganneKey = loganneKey
+	panel := newServiceListPanel(loganneEndpoint, loganneKey, system)
 
 	log.Printf("Starting %s — performing initial service sweep...", system)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
