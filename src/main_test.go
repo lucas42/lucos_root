@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -260,5 +264,70 @@ func TestServiceWorkerContainsPreamble(t *testing.T) {
 	// indicator spins forever (lucas42/lucos_root#145).
 	if !strings.Contains(body, "self.clients.claim()") {
 		t.Error("serviceworker.js should claim existing clients on activate")
+	}
+}
+
+func TestLoganneKeyIsRequired(t *testing.T) {
+	for _, value := range []string{"", " \n"} {
+		t.Setenv("KEY_LUCOS_LOGANNE", value)
+		if _, err := loganneKeyFromEnv(); err == nil || !strings.Contains(err.Error(), "KEY_LUCOS_LOGANNE") {
+			t.Errorf("expected an error naming the variable for %q, got %v", value, err)
+		}
+	}
+	t.Setenv("KEY_LUCOS_LOGANNE", "test-key\n")
+	if key, err := loganneKeyFromEnv(); err != nil || key != "test-key" {
+		t.Errorf("got %q, %v", key, err)
+	}
+}
+
+// lockedBuffer collects log output written by the posting goroutine.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLoganneEventSendsKeyAndLogsRejection(t *testing.T) {
+	auth := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	var logged lockedBuffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	p := newServiceListPanel(srv.URL, "lucos_root")
+	p.loganneKey = "test-key"
+	p.emitLoganneLocked("serviceUnavailable", "test")
+
+	select {
+	case got := <-auth:
+		if got != "Bearer test-key" {
+			t.Errorf("Authorization header was %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no request made")
+	}
+	expected := "ERROR: loganne rejected serviceUnavailable event with HTTP 401"
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(logged.String(), expected); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("rejection not logged, got %q", logged.String())
+		}
+	}
+	if strings.Contains(logged.String(), "test-key") {
+		t.Error("key was logged")
 	}
 }

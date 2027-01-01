@@ -11,6 +11,7 @@ services:
       - PORT
       - APP_ORIGIN  # reserved: used by future auth middleware (lucos_root#135)
       - LOGANNE_ENDPOINT
+      - KEY_LUCOS_LOGANNE
     healthcheck:
       test: ["CMD", "/lucos_root", "--healthcheck"]
       interval: 10s

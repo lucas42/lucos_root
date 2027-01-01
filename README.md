@@ -9,6 +9,9 @@ A homescreen for lucos modules.
 ## Runtime dependencies
 Apache 2.4
 
+## Environment Variables
+* `KEY_LUCOS_LOGANNE` - the key sent to Loganne with each event; the app won't start without it
+
 ## Running
 `nice -19 docker compose up -d --no-build`
 
